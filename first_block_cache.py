@@ -1,7 +1,9 @@
 import contextlib
 import dataclasses
+import inspect
 import unittest
 import sys
+import weakref
 from collections import defaultdict
 from typing import DefaultDict, Dict, Optional
 
@@ -16,29 +18,57 @@ import torch.nn.functional as F
 @dataclasses.dataclass
 class CacheContext:
     buffers: Dict[str, torch.Tensor] = dataclasses.field(default_factory=dict)
-    step_counter: int = 0  # Diffusion step counter
-    last_threshold: float = 0.0
     cache_hits: int = 0
     cache_misses: int = 0
-    
+    # Why the misses missed. Counted because a cache that never fires is indistinguishable from
+    # one that is switched off, and the two have completely different fixes.
+    blocked_by_magnitude: int = 0
+    blocked_by_direction: int = 0
+    blocked_by_shape: int = 0
+    # Similarity said yes and the caller overruled it: outside the start/end window, or over
+    # max_consecutive_cache_hits. Counted separately so the reasons add up to the misses --
+    # a breakdown that does not balance is one nobody can act on.
+    blocked_by_limit: int = 0
+    blocked_by_cold_start: int = 0
+    last_similarity: bool = False
+    worst_direction: float = 1.0
+    # The range of relative-L1 distances actually seen. Reported so a threshold can be chosen
+    # from the model's own behaviour instead of from a number that happened to suit a different
+    # architecture: how far the first-block residual moves between steps depends on how much of
+    # the cached stack block 0 represents. Measured here, 54-block HunyuanVideo 1.5 stays in
+    # 0.02-0.40 while 5-block FLUX.2 Klein runs 0.16-0.55, so one setting cannot serve both.
+    min_magnitude: float = float("inf")
+    max_magnitude: float = 0.0
+
     @torch.compiler.disable()
     def get_buffer(self, name: str) -> Optional[torch.Tensor]:
         return self.buffers.get(name)
-    
+
     @torch.compiler.disable()
-    def set_buffer(self, name: str, buffer: torch.Tensor):
-        # Ensures buffer is contiguous and detached
-        if buffer is not None:
+    def set_buffer(self, name: str, buffer):
+        # Detached and contiguous, part by part: a hidden state is a single tensor for most
+        # models and a tuple of modalities for LTX-2.5.
+        if buffer is None:
+            return
+        if isinstance(buffer, (tuple, list)):
+            stored = [b.detach().contiguous() for b in buffer]
+            self.buffers[name] = tuple(stored) if isinstance(buffer, tuple) else stored
+        else:
             self.buffers[name] = buffer.detach().contiguous()
-    
+
     def clear_buffers(self):
         self.buffers.clear()
-        self.step_counter = 0
         self.cache_hits = 0
         self.cache_misses = 0
-    
-    def increment_step(self):
-        self.step_counter += 1
+        self.blocked_by_magnitude = 0
+        self.blocked_by_direction = 0
+        self.blocked_by_shape = 0
+        self.blocked_by_limit = 0
+        self.blocked_by_cold_start = 0
+        self.last_similarity = False
+        self.worst_direction = 1.0
+        self.min_magnitude = float("inf")
+        self.max_magnitude = 0.0
 
 
 # ==============================================================================
@@ -47,9 +77,78 @@ class CacheContext:
 
 _current_cache_context: Optional[CacheContext] = None
 
+# Every context handed out, held weakly. There is more than one live at a time -- the caller keeps
+# a separate cache per conditioning branch, because comfy/samplers.py runs the positive and
+# negative passes as separate model calls whenever their shapes differ. Freeing only the context
+# that happens to be current at the end of a run would leave the others holding device memory
+# until the next generation replaced them.
+# Weak references rather than a WeakSet: CacheContext is a dataclass with eq=True, so Python has
+# set its __hash__ to None and it cannot go in a set at all.
+_live_cache_contexts: "list[weakref.ref]" = []
+
+
+def _prune_cache_contexts() -> None:
+    _live_cache_contexts[:] = [ref for ref in _live_cache_contexts if ref() is not None]
+
 
 def create_cache_context() -> CacheContext:
-    return CacheContext()
+    context = CacheContext()
+    if len(_live_cache_contexts) > 16:
+        _prune_cache_contexts()
+    _live_cache_contexts.append(weakref.ref(context))
+    return context
+
+
+def clear_all_cache_contexts(report: bool = True) -> None:
+    """Drop the buffers of every live context and detach the current one.
+
+    Reports the tally on the way out. FBCache is only observable as "the run felt faster", so a
+    run where it never fired looks exactly like a run without the node -- which is how a cache
+    that had been dead for every non-LTX model went unnoticed. One line at the end says whether
+    it did anything and, if not, which criterion refused.
+    """
+    hits = misses = magnitude = direction = shape = limit = cold = 0
+    worst = 1.0
+    low, high = float("inf"), 0.0
+    for ref in _live_cache_contexts:
+        context = ref()
+        if context is None:
+            continue
+        hits += context.cache_hits
+        misses += context.cache_misses
+        magnitude += context.blocked_by_magnitude
+        direction += context.blocked_by_direction
+        shape += context.blocked_by_shape
+        limit += context.blocked_by_limit
+        cold += context.blocked_by_cold_start
+        worst = min(worst, context.worst_direction)
+        low = min(low, context.min_magnitude)
+        high = max(high, context.max_magnitude)
+        context.clear_buffers()
+    if report and (hits or misses):
+        reasons = []
+        if magnitude:
+            reasons.append(f"{magnitude} over tolerance")
+        if direction:
+            reasons.append(f"{direction} by direction (worst cos {worst:.4f})")
+        if shape:
+            reasons.append(f"{shape} shape change")
+        if limit:
+            reasons.append(f"{limit} vetoed by window or consecutive-hit limit")
+        if cold:
+            reasons.append(f"{cold} with nothing cached yet")
+        detail = f" -- {', '.join(reasons)}" if reasons else ""
+        print(f"[WaveSpeed] FBCache: {hits} hits, {misses} misses{detail}")
+        if high > 0.0:
+            print(f"[WaveSpeed] This model's step-to-step residual distance ranged "
+                  f"{low:.4f} to {high:.4f}. A residual_diff_threshold near the low end caches "
+                  f"rarely; near the high end it caches almost always.")
+        if hits == 0 and direction and not magnitude:
+            print("[WaveSpeed] Every miss was refused by the direction gate, not by your "
+                  "threshold. Raising residual_diff_threshold cannot help; lower "
+                  "direction_threshold (or set it to -1 to disable it).")
+    _prune_cache_contexts()
+    set_current_cache_context(None)
 
 
 def get_current_cache_context() -> Optional[CacheContext]:
@@ -88,6 +187,59 @@ def set_buffer(name: str, buffer: torch.Tensor):
 
 
 # ==============================================================================
+# HIDDEN STATES THAT ARE NOT A SINGLE TENSOR
+# ==============================================================================
+#
+# Most blocks take one tensor and give one back, so residual arithmetic is plain subtraction.
+# LTX-2.5 does not: BasicAVTransformerBlock takes `x: Tuple[Tensor, Tensor]` -- video and audio
+# travelling together -- and returns the pair. Everything below treats a hidden state as a
+# *sequence of parts*, where the ordinary case is a sequence of one, so the cache logic is
+# written once and works for both.
+
+def parts_of(state):
+    """View a hidden state as a list of tensors."""
+    if isinstance(state, (tuple, list)):
+        return list(state)
+    return [state]
+
+
+def rebuild_like(reference, parts):
+    """Put parts back into the shape `reference` had."""
+    if isinstance(reference, tuple):
+        return tuple(parts)
+    if isinstance(reference, list):
+        return list(parts)
+    return parts[0]
+
+
+def subtract_states(after, before):
+    """after - before, part by part."""
+    result = [a - b for a, b in zip(parts_of(after), parts_of(before))]
+    return rebuild_like(after, [r.contiguous() for r in result])
+
+
+def add_scaled_state(state, residual, scale: float):
+    """state + residual * scale, part by part."""
+    result = [s + r * scale for s, r in zip(parts_of(state), parts_of(residual))]
+    return rebuild_like(state, [r.contiguous() for r in result])
+
+
+def clone_state(state):
+    """A copy that later in-place block updates cannot reach."""
+    return rebuild_like(state, [p.clone() for p in parts_of(state)])
+
+
+def leading_part(state) -> torch.Tensor:
+    """The part the cache decides on.
+
+    With a tuple the decision is made on the first element. For LTX-2.5 that is video, which
+    carries nearly all of the tokens and all of the visible result; the audio stream can even be
+    empty, in which case its residual is a zero-sized tensor and says nothing at all.
+    """
+    return parts_of(state)[0]
+
+
+# ==============================================================================
 # EXECUTION PATCH - COMPATIBLE WITH 0.8.2
 # ==============================================================================
 
@@ -117,12 +269,7 @@ def patch_get_output_data():
     # Wrapper that works with 2 or 3 return values
     def new_get_output_data(*args, **kwargs):
         result = get_output_data(*args, **kwargs)
-        
-        ctx = get_current_cache_context()
-        if ctx is not None:
-            ctx.clear_buffers()
-            set_current_cache_context(None)
-        
+        clear_all_cache_contexts()
         return result
     
     new_get_output_data._wavespeed_patched = True
@@ -133,96 +280,161 @@ def patch_get_output_data():
 # SIMILARITY AND CACHE FUNCTIONS - CORRECTED VERSION
 # ==============================================================================
 
+# The direction gate's original value. Upstream (chengzeyi) compared relative L1 alone; this
+# second criterion arrived with the fork's FLUX work and has been invisible ever since -- a user
+# raising `residual_diff_threshold` and seeing nothing happen had no way to learn that a
+# hardcoded cosine bound was refusing every hit. Kept as the default so behaviour is unchanged,
+# but it is now a parameter, and -1.0 turns it off for upstream's single-criterion behaviour.
+DEFAULT_DIRECTION_THRESHOLD = 0.95
+
+
 @torch.compiler.disable()
-def compute_tensor_similarity(t1: torch.Tensor, t2: torch.Tensor, threshold: float) -> bool:
-    """
-    Computes similarity using multiple metrics for greater robustness.
+def compute_tensor_similarity(t1: torch.Tensor, t2: torch.Tensor, threshold: float,
+                              direction_threshold: float = DEFAULT_DIRECTION_THRESHOLD) -> bool:
+    """Decide whether two first-block residuals are close enough to reuse the cached result.
+
+    Two independent criteria, both of which must pass:
+      magnitude  relative L1 distance below `threshold` (the slider)
+      direction  cosine similarity above `direction_threshold`
+
+    They mostly agree -- relative L1 already grows when the direction turns -- and the cosine
+    only adds information for a rotation that leaves magnitude untouched. It is also not scale
+    free: how far consecutive residuals rotate depends on the sampler's step size, so a value
+    tuned on one schedule can silently forbid every hit on another.
     """
     if t1.shape != t2.shape:
+        _record_similarity(None, None, threshold, direction_threshold, False)
         return False
-    
-    # Convert to float32 to avoid numerical issues
+
     t1_f = t1.float()
     t2_f = t2.float()
-    
-    # Metric 1: Relative MAE (Mean Absolute Error)
+
     diff_abs = (t1_f - t2_f).abs().mean()
     base_abs = t1_f.abs().mean().clamp(min=1e-8)
     mae_relative = (diff_abs / base_abs).item()
-    
-    # Metric 2: Cosine similarity (vector direction)
-    t1_flat = t1_f.flatten()
-    t2_flat = t2_f.flatten()
-    cos_sim = F.cosine_similarity(t1_flat.unsqueeze(0), t2_flat.unsqueeze(0)).item()
-    
-    # Metric 3: Relative MSE to capture outliers
-    mse = ((t1_f - t2_f) ** 2).mean()
-    base_var = (t1_f ** 2).mean().clamp(min=1e-8)
-    mse_relative = (mse / base_var).item()
-    
-    # Combined decision: uses MAE as primary, but validates with cosine
-    is_similar = (mae_relative < threshold) and (cos_sim > 0.95)
-    
-    # Uncomment for debugging:
-    # print(f"[WS] MAE: {mae_relative:.4f} | Cos: {cos_sim:.4f} | Threshold: {threshold} | {'HIT' if is_similar else 'MISS'}")
-    
+
+    cos_sim = F.cosine_similarity(t1_f.flatten().unsqueeze(0),
+                                  t2_f.flatten().unsqueeze(0)).item()
+
+    magnitude_ok = mae_relative < threshold
+    # <= -1.0 disables: cosine cannot go below -1, so any bound at or under it is vacuous, and
+    # -1.0 is the documented "off" value. A strict < would leave -1.0 rejecting exact opposites.
+    direction_ok = direction_threshold <= -1.0 or cos_sim > direction_threshold
+    is_similar = magnitude_ok and direction_ok
+    _record_similarity(mae_relative, cos_sim, threshold, direction_threshold, is_similar)
     return is_similar
 
 
+def _record_similarity(mae, cos, threshold, direction_threshold, verdict) -> None:
+    """Tally *why* the similarity test went the way it did.
+
+    Deliberately does not touch cache_hits/cache_misses. The similarity verdict is not the final
+    decision -- `validate_can_use_cache_function` can still veto it for being outside the
+    start/end window or for exceeding max_consecutive_cache_hits -- so counting hits here reports
+    caching that never happened. `note_cache_decision` records the outcome that was acted on.
+    """
+    context = get_current_cache_context()
+    if context is None:
+        return
+    if mae is not None:
+        context.min_magnitude = min(context.min_magnitude, mae)
+        context.max_magnitude = max(context.max_magnitude, mae)
+    context.last_similarity = bool(verdict)
+    if verdict:
+        return
+    if mae is None:
+        context.blocked_by_shape += 1
+    elif mae >= threshold:
+        context.blocked_by_magnitude += 1
+    else:
+        # Magnitude passed and it still missed, so the direction gate is the one refusing.
+        context.blocked_by_direction += 1
+        context.worst_direction = min(context.worst_direction, cos)
+
+
 @torch.compiler.disable()
-def get_can_use_cache(current_first_residual: torch.Tensor, threshold: float) -> bool:
+def note_cache_decision(used: bool) -> None:
+    """Record the decision the caller actually acted on, after any validation veto."""
+    context = get_current_cache_context()
+    if context is None:
+        return
+    if used:
+        context.cache_hits += 1
+        return
+    context.cache_misses += 1
+    if context.last_similarity:
+        # The residuals matched; the window or the consecutive-hit limit refused.
+        context.blocked_by_limit += 1
+
+
+@torch.compiler.disable()
+def get_can_use_cache(current_first_residual: torch.Tensor, threshold: float,
+                      direction_threshold: float = DEFAULT_DIRECTION_THRESHOLD) -> bool:
     """
     Determines whether to use cache based on first residual similarity.
     """
     prev_residual = get_buffer("first_hidden_states_residual")
-    
+
     if prev_residual is None:
+        # Nothing to compare against yet: the first decision of every sampling run, and of every
+        # conditioning branch. Recorded so the reasons add up to the misses instead of leaving an
+        # unexplained remainder that looks like a defect.
+        context = get_current_cache_context()
+        if context is not None:
+            context.blocked_by_cold_start += 1
+            context.last_similarity = False
         return False
-    
-    return compute_tensor_similarity(prev_residual, current_first_residual, threshold)
+
+    # Compared on the leading part so a tuple hidden state decides on one modality rather than
+    # on an average across two that move at different rates.
+    return compute_tensor_similarity(leading_part(prev_residual),
+                                     leading_part(current_first_residual), threshold,
+                                     direction_threshold)
 
 
 @torch.compiler.disable()
 def apply_cached_residual(
-    hidden_states: torch.Tensor,
-    current_first_residual: torch.Tensor,
-    encoder_hidden_states: Optional[torch.Tensor] = None
+    hidden_states,
+    current_first_residual,
+    encoder_hidden_states=None
 ):
     """
     Applies cached residual with adaptive scale correction.
     """
     cached_residual = get_buffer("hidden_states_residual")
     prev_first_residual = get_buffer("first_hidden_states_residual")
-    
+
     if cached_residual is None:
         if encoder_hidden_states is None:
             return hidden_states
         return hidden_states, encoder_hidden_states
-    
-    # Computes scale factor based on first residual change
+
+    # Computes scale factor based on first residual change. Measured on the leading part, which
+    # is the same part the hit/miss decision was made on -- a tuple hidden state must not have
+    # its correction driven by a modality the decision ignored, and for LTX-2.5 the audio part
+    # can be empty, which would make its RMS meaningless.
     scale_factor = 1.0
     if prev_first_residual is not None:
-        # Uses RMS norm (Root Mean Square) which is more stable
-        prev_norm = prev_first_residual.square().mean().sqrt().clamp(min=1e-8)
-        curr_norm = current_first_residual.square().mean().sqrt().clamp(min=1e-8)
-        
+        previous = leading_part(prev_first_residual)
+        current = leading_part(current_first_residual)
+        prev_norm = previous.square().mean().sqrt().clamp(min=1e-8)
+        curr_norm = current.square().mean().sqrt().clamp(min=1e-8)
+
         # Computes ratio, but limits to avoid explosion/collapse
         scale_factor = (curr_norm / prev_norm).item()
         scale_factor = max(0.85, min(1.15, scale_factor))
-    
-    # Applies scaled residual
-    hidden_states = hidden_states + (cached_residual * scale_factor)
-    hidden_states = hidden_states.contiguous()
-    
+
+    hidden_states = add_scaled_state(hidden_states, cached_residual, scale_factor)
+
     if encoder_hidden_states is None:
         return hidden_states
-    
+
     # Processes encoder_hidden_states if it exists
     cached_encoder_residual = get_buffer("encoder_hidden_states_residual")
     if cached_encoder_residual is not None:
-        encoder_hidden_states = encoder_hidden_states + (cached_encoder_residual * scale_factor)
-        encoder_hidden_states = encoder_hidden_states.contiguous()
-    
+        encoder_hidden_states = add_scaled_state(encoder_hidden_states,
+                                                 cached_encoder_residual, scale_factor)
+
     return hidden_states, encoder_hidden_states
 
 
@@ -230,92 +442,210 @@ def apply_cached_residual(
 # MODEL ARCHITECTURE DETECTION
 # ==============================================================================
 
-def detect_model_architecture(model):
+@dataclasses.dataclass
+class ModelRoute:
+    """How ApplyFBCacheOnModel will drive one model. See detect_model_route."""
+
+    kind: str                             # "unet" | "flux" | "generic"
+    description: str                      # what to print, and why this route was chosen
+    target: Optional[torch.nn.Module] = None   # module the blocks live on, if not the model itself
+    patch_function: Optional[object] = None    # for "unet" and "flux"
+    double_blocks_name: Optional[str] = None   # for "generic"
+    single_blocks_name: Optional[str] = None
+    return_hidden_states_only: bool = False
+    cat_hidden_states_first: bool = False
+    is_non_native_ltxv: bool = False
+
+
+def _accepts_single_argument(module) -> bool:
+    """True if `module(x)` is a legal call: forward demands no more than one positional argument.
+
+    Phrased as a rejection rather than a match on purpose. comfy.ops picks a Linear per weight
+    format and they do not agree on a signature -- `disable_weight_init.Linear.forward` is
+    `(self, *args, **kwargs)` (zero named arguments), while the class an fp8 checkpoint gets is
+    `(input, *args, **kwargs)` (one). Requiring exactly one would reject the first; requiring
+    isinstance(nn.Linear) would reject the second, whose MRO is Linear -> Module ->
+    CastWeightBiasOp with no torch.nn.Linear in it. What must be excluded is the multi-argument
+    case, HunyuanVideo's TokenRefiner(x, c, mask), and that is what this tests.
     """
-    Detects diffusion model architecture based on specific structural attributes.
-    This is more reliable than checking class names.
-    
-    Returns: 'flux', 'unet', 'zimage', or None
-    """
+    if module is None:
+        return False
+    forward = getattr(module, "forward", None)
+    if forward is None:
+        return False
     try:
-        diffusion_model = model.model.diffusion_model
-    except AttributeError:
-        return None
-    
-    # FLUX Detection: Has both double_blocks AND single_blocks
-    # This is the most distinctive feature of FLUX's dual-stream architecture
-    has_double_blocks = hasattr(diffusion_model, 'double_blocks')
-    has_single_blocks = hasattr(diffusion_model, 'single_blocks')
-    
-    if has_double_blocks and has_single_blocks:
-        return 'flux'
-    
-    # UNet Detection: Has input_blocks, middle_block, output_blocks
-    # Classic UNet structure used in SD1.5, SDXL, etc.
-    has_input_blocks = hasattr(diffusion_model, 'input_blocks')
-    has_middle_block = hasattr(diffusion_model, 'middle_block')
-    has_output_blocks = hasattr(diffusion_model, 'output_blocks')
-    
-    if has_input_blocks and has_middle_block and has_output_blocks:
-        return 'unet'
-    
-    # Z-Image Detection: Has transformer_blocks (single list) + modality stems
-    # S3-DiT uses unified transformer blocks with modality-specific preprocessing
-    has_transformer_blocks = hasattr(diffusion_model, 'transformer_blocks')
-    
-    # Z-Image specific: Check for modality stems (img_stem, text_stem)
-    # or check for 3D RoPE embedder (pe_embedder with 3D support)
-    has_img_stem = hasattr(diffusion_model, 'img_stem')
-    has_text_stem = hasattr(diffusion_model, 'text_stem')
-    has_pe_embedder = hasattr(diffusion_model, 'pe_embedder')
-    
-    # Additional check: Z-Image has img_in and txt_in for token projection
-    has_img_in = hasattr(diffusion_model, 'img_in')
-    has_txt_in = hasattr(diffusion_model, 'txt_in')
-    
-    # Z-Image detection logic:
-    # Must have transformer_blocks AND either:
-    # - Modality stems (img_stem/text_stem), OR
-    # - Token projection layers (img_in/txt_in) with pe_embedder
-    if has_transformer_blocks:
-        if (has_img_stem or has_text_stem):
-            return 'zimage'
-        if has_img_in and has_txt_in and has_pe_embedder:
-            return 'zimage'
-    
-    return None
+        parameters = list(inspect.signature(forward).parameters.values())
+    except (TypeError, ValueError):
+        # C-implemented forwards have no introspectable signature; assume the simple shape.
+        return True
+    required = [p for p in parameters
+                if p.default is inspect.Parameter.empty
+                and p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                               inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    return len(required) <= 1
 
 
-def get_model_patch_function(model):
+def detect_model_route(diffusion_model) -> ModelRoute:
+    """Single source of truth for how a model is dispatched. Raises ValueError if unsupported.
+
+    Two families of route exist, and they are not interchangeable:
+
+    "unet" and "flux" *replace* the model's forward with a rewrite that hardcodes that
+    architecture's argument list. They are fast and exact for the architecture they were written
+    for, and they break outright on anything else -- so the test for them has to be the arguments
+    the rewrite dereferences, not the shape of the block lists. Several ComfyUI models carry
+    `double_blocks` + `single_blocks` without FLUX's signature:
+
+        HunyuanVideo, HunyuanVideo 1.5   vector_in is None, txt_in is a TokenRefiner
+        Chroma, Chroma Radiance          no vector_in at all
+        Hunyuan3D                        no txt_in at all (it is cond_in)
+
+    "generic" leaves the model's own forward alone and swaps its block list for a
+    CachedTransformerBlocks wrapper, so it works for anything whose blocks take
+    (hidden, encoder_hidden, ...). Every model above belongs here, and did before detection
+    became structural.
     """
-    Returns the appropriate patch function based on model architecture.
-    Raises clear error if model is not supported.
+    if diffusion_model is None:
+        raise ValueError("[WaveSpeed] No diffusion model to patch")
+
+    class_name = type(diffusion_model).__name__
+
+    # Classic UNet: SD1.5, SDXL and descendants.
+    if all(hasattr(diffusion_model, name)
+           for name in ("input_blocks", "middle_block", "output_blocks")):
+        return ModelRoute(kind="unet",
+                          description=f"UNet architecture: {class_name}",
+                          patch_function=create_patch_unet_model__forward)
+
+    # FLUX proper: dual-stream blocks *and* embedding layers shaped the way the rewrite calls
+    # them. Note the test on txt_in is its arity, not its type: comfy.ops picks a Linear
+    # implementation per weight format, and the ones used for fp8 and quantized checkpoints do
+    # not inherit from torch.nn.Linear at all (their MRO is Linear -> Module -> CastWeightBiasOp),
+    # so an isinstance check silently sends real FLUX checkpoints down the generic path.
+    # What the rewrite actually needs is `self.txt_in(txt)` with a single argument, which is what
+    # separates FLUX's projection from HunyuanVideo's TokenRefiner(x, c, mask).
+    if (hasattr(diffusion_model, "double_blocks") and hasattr(diffusion_model, "single_blocks")
+            and hasattr(diffusion_model, "vector_in")
+            and _accepts_single_argument(getattr(diffusion_model, "txt_in", None))):
+        params = getattr(diffusion_model, "params", None)
+        # FLUX.2 carries the same block layout but modulates globally, so the rewrite -- which
+        # builds `vec` as a single tensor and unshuffles the latent by 2 -- cannot drive it; on
+        # flux-2-klein it fails with "mat1 and mat2 shapes cannot be multiplied
+        # (1024x512 and 128x3072)". It still fits the generic path, with one restriction.
+        if getattr(params, "global_modulation", False):
+            return _generic_route(diffusion_model, class_name,
+                                  # FLUX.2 recomputes `vec` between the two block loops
+                                  # (comfy/ldm/flux/model.py:264 calls single_stream_modulation),
+                                  # so the wrapper cannot own the single blocks: it would replay
+                                  # the double-stream modulation tuple against a SingleStreamBlock
+                                  # that wants `mod.scale`. Cache the double stack only and let
+                                  # the model run its own single blocks with its own `vec`.
+                                  take_single_blocks=False)
+        return ModelRoute(kind="flux",
+                          description=f"FLUX architecture: {class_name}",
+                          patch_function=create_patch_flux_forward)
+
+    return _generic_route(diffusion_model, class_name)
+
+
+# Sub-modules a model drives from the index of its own block loop. Swapping the block list for a
+# single wrapper makes that loop run exactly once, so anything keyed on `i` fires once instead of
+# at every mapped layer -- silently, and faster, which reads as a working cache:
+#
+#   vace_blocks     VaceWanModel injects `x += c_skip * vace_strength` at the indices in
+#                   vace_layers_mapping, and the VACE blocks also chain their own state `c`
+#                   across iterations. Measured on wan2.1_vace_1.3B: 1.42x with *zero* cache
+#                   hits and relL2 0.59 against the unpatched model.
+#   audio_injector  WanModel_S2V calls `self.audio_injector(x, i, ...)` after every block.
+#
+# Supporting either means rewriting that model's forward the way create_patch_flux_forward
+# rewrites FLUX's -- placing the cache decision inside the real loop rather than around it. That
+# is a copy of upstream code that drifts, which is exactly how the FLUX rewrite here came to be
+# broken for four architectures, so these are refused rather than approximated.
+INDEX_INTERLEAVED_ATTRIBUTES = ("vace_blocks", "audio_injector")
+
+
+def _generic_route(diffusion_model, class_name: str, take_single_blocks: bool = True) -> ModelRoute:
+    """Wrap the model's block list with CachedTransformerBlocks, leaving its forward alone.
+
+    `take_single_blocks=False` caches only the first list and lets the model run its own
+    single-stream stack. That is required whenever the model rebuilds state between the two loops,
+    because CachedTransformerBlocks replays one kwargs dict across both and cannot reproduce work
+    the model does in between.
     """
-    arch = detect_model_architecture(model)
-    
-    if arch == 'flux':
-        return create_patch_flux_forward
-    elif arch == 'unet':
-        return create_patch_unet_model__forward
-    elif arch == 'zimage':
-        return create_patch_zimage_forward
+    # LTXVTransformer3D is a wrapper, so descend into the transformer it holds.
+    target = diffusion_model
+    is_non_native_ltxv = class_name == "LTXVTransformer3D"
+    if is_non_native_ltxv:
+        target = diffusion_model.transformer
+
+    # The generic path replaces the block list with a single wrapper, so the model's own loop
+    # runs exactly once. That is invisible as long as the loop only calls blocks -- but a loop
+    # that also does index-dependent work outside the call silently loses it. VaceWanModel is the
+    # clear case: comfy/ldm/wan/model.py looks up `self.vace_layers_mapping.get(i)` per iteration
+    # and injects a VACE block at the mapped indices, so wrapping leaves exactly one injection
+    # instead of all of them. Measured on wan2.1_vace_1.3B: 1.42x faster with *zero* cache hits
+    # and relL2 0.59 against the unpatched model -- work quietly skipped, not cached.
+    interleaved = next((name for name in INDEX_INTERLEAVED_ATTRIBUTES if hasattr(target, name)),
+                       None)
+    if interleaved:
+        raise ValueError(
+            f"[WaveSpeed] {class_name} drives `self.{interleaved}` from the index of its main "
+            f"block loop, and this path collapses that loop to a single iteration, so those "
+            f"injections would run once instead of at every mapped layer. Not supported."
+        )
+
+    # "blocks" is last so a model carrying both a specific name and a generic one keeps the
+    # specific one. Wan (WanModel, CameraWanModel) keeps its stack there, and its absence from
+    # this list was the only reason plain Wan was rejected outright.
+    for attribute in ("layers", "transformer_blocks", "double_blocks", "joint_blocks", "blocks"):
+        if hasattr(target, attribute):
+            double_blocks_name = attribute
+            break
     else:
-        # Provide helpful error message with debug info
-        try:
-            diffusion_model = model.model.diffusion_model
-            attrs = dir(diffusion_model)
-            # Filter to main structural attributes
-            structural_attrs = [a for a in attrs if not a.startswith('_') and 
-                               any(keyword in a.lower() for keyword in 
-                                   ['block', 'layer', 'stem', 'embed', 'in', 'out'])]
-            
-            raise ValueError(
-                f"[WaveSpeed] Unsupported model architecture. Could not detect FLUX, UNet, or Z-Image.\n"
-                f"Detected attributes: {structural_attrs[:10]}\n"
-                f"Please report this issue with your model type."
-            )
-        except Exception as e:
-            raise ValueError(f"[WaveSpeed] Could not analyze model structure: {str(e)}")
+        attrs = [a for a in dir(target) if not a.startswith("_")
+                 and any(k in a.lower() for k in ("block", "layer", "stem", "embed", "in", "out"))]
+        raise ValueError(
+            f"[WaveSpeed] No supported block structure found for {class_name}\n"
+            f"Detected attributes: {attrs[:15]}\n"
+            f"Supported structures:\n"
+            f"  - UNet: input_blocks + middle_block + output_blocks\n"
+            f"  - FLUX: double_blocks + single_blocks + vector_in + Linear txt_in\n"
+            f"  - generic: layers, transformer_blocks, double_blocks, joint_blocks or blocks"
+        )
+
+
+    single_blocks_name = ("single_blocks"
+                          if take_single_blocks and hasattr(target, "single_blocks") else None)
+    # Single-stream stacks hand back only the hidden states; there is no encoder stream to unpack.
+    # Wan's WanAttentionBlock returns just `x`, and so do LTXV and NextDiT.
+    #
+    # Matched against the whole MRO, not the leaf name. `== "LTXVModel"` misses LTXAVModel, which
+    # subclasses it -- that string comparison is why LTX-2.5 got neither this setting nor the
+    # pre-block copy, while LTX-2.3 got both.
+    ancestry = {cls.__name__ for cls in type(target).__mro__}
+    hidden_only = (bool(ancestry & {"LTXVModel", "NextDiT"}) or is_non_native_ltxv
+                   or double_blocks_name == "blocks")
+    return ModelRoute(
+        kind="generic",
+        description=(f"CachedTransformerBlocks for {class_name} on '{double_blocks_name}'"
+                     + (f" + '{single_blocks_name}'" if single_blocks_name else "")
+                     + f", return_only={hidden_only}"),
+        target=target,
+        double_blocks_name=double_blocks_name,
+        single_blocks_name=single_blocks_name,
+        return_hidden_states_only=hidden_only,
+        # Left False for every ComfyUI model, HunyuanVideo included. This flag used to be set for
+        # HunyuanVideo, but comfy/ldm/hunyuan_video/model.py:416 does `torch.cat((txt, img), 1)`
+        # -- text first -- exactly like flux, and the positional encoding is built from
+        # `cat((txt_ids, img_ids))` to match. Concatenating image-first hands the single-stream
+        # blocks a sequence whose positions no longer line up with `pe`; measured on a synthetic
+        # dual-stream model that costs relL2 0.147 against the unpatched forward. HunyuanVideo 1.5
+        # never showed it because that checkpoint has 54 double blocks and no single blocks, which
+        # makes the cat/split a no-op round trip.
+        cat_hidden_states_first=False,
+        is_non_native_ltxv=is_non_native_ltxv,
+    )
 
 
 # ==============================================================================
@@ -326,7 +656,8 @@ def create_patch_flux_forward(
     model,
     *,
     residual_diff_threshold: float,
-    validate_can_use_cache_function=None
+    validate_can_use_cache_function=None,
+    direction_threshold: float = DEFAULT_DIRECTION_THRESHOLD,
 ):
     """
     Creates patch for FLUX model with corrected cache logic.
@@ -479,8 +810,13 @@ def create_patch_flux_forward(
         img_ids = kwargs.get("img_ids")
         txt_ids = kwargs.get("txt_ids")
         
-        if txt is None or y is None:
-            raise ValueError("[WaveSpeed] Missing required arguments: txt and y")
+        # `y` is only required when the model actually has a vector_in to feed it to. FLUX
+        # variants built with vec_in_dim=None set self.vector_in to None and skip it, exactly as
+        # comfy/ldm/flux/model.py does, so demanding `y` here would reject a valid FLUX.
+        if txt is None:
+            raise ValueError("[WaveSpeed] Missing required argument: txt")
+        if y is None and getattr(self, "vector_in", None) is not None:
+            raise ValueError("[WaveSpeed] Missing required argument: y")
         
         patches_replace = transformer_options.get("patches_replace", {})
         
@@ -526,7 +862,8 @@ def create_patch_flux_forward(
                 raise ValueError("[WaveSpeed] Guidance required for guidance_embed model")
             vec = vec + self.guidance_in(timestep_embedding(guidance, 256).to(img.dtype))
         
-        vec = vec + self.vector_in(y[:, :self.params.vec_in_dim])
+        if getattr(self, "vector_in", None) is not None:
+            vec = vec + self.vector_in(y[:, :self.params.vec_in_dim])
         txt = self.txt_in(txt)
         
         ids = torch.cat((txt_ids, img_ids), dim=1)
@@ -589,10 +926,11 @@ def create_patch_flux_forward(
         first_residual = first_residual.contiguous()
         
         # Decides whether to use cache
-        can_use_cache = get_can_use_cache(first_residual, residual_diff_threshold)
+        can_use_cache = get_can_use_cache(first_residual, residual_diff_threshold, direction_threshold)
         
         if validate_can_use_cache_function:
             can_use_cache = validate_can_use_cache_function(can_use_cache)
+        note_cache_decision(can_use_cache)
         
         # Graph break for PyTorch
         torch._dynamo.graph_break()
@@ -654,7 +992,8 @@ def create_patch_unet_model__forward(
     model,
     *,
     residual_diff_threshold: float,
-    validate_can_use_cache_function=None
+    validate_can_use_cache_function=None,
+    direction_threshold: float = DEFAULT_DIRECTION_THRESHOLD,
 ):
     """
     Patch for UNet models (SD 1.5, SDXL, etc).
@@ -774,10 +1113,11 @@ def create_patch_unet_model__forward(
             
             if id == 1:
                 first_residual = (h - h_before).contiguous()
-                can_use_cache = get_can_use_cache(first_residual, residual_diff_threshold)
+                can_use_cache = get_can_use_cache(first_residual, residual_diff_threshold, direction_threshold)
                 
                 if validate_can_use_cache_function:
                     can_use_cache = validate_can_use_cache_function(can_use_cache)
+                note_cache_decision(can_use_cache)
                 
                 if not can_use_cache:
                     set_buffer("first_hidden_states_residual", first_residual)
@@ -825,7 +1165,8 @@ def create_patch_zimage_forward(
     model,
     *,
     residual_diff_threshold: float,
-    validate_can_use_cache_function=None
+    validate_can_use_cache_function=None,
+    direction_threshold: float = DEFAULT_DIRECTION_THRESHOLD,
 ):
     """
     Creates patch for Z-Image Turbo model (S3-DiT architecture) with cache logic.
@@ -1002,10 +1343,11 @@ def create_patch_zimage_forward(
         first_residual = first_residual.contiguous()
         
         # Decide whether to use cache
-        can_use_cache = get_can_use_cache(first_residual, residual_diff_threshold)
+        can_use_cache = get_can_use_cache(first_residual, residual_diff_threshold, direction_threshold)
         
         if validate_can_use_cache_function:
             can_use_cache = validate_can_use_cache_function(can_use_cache)
+        note_cache_decision(can_use_cache)
         
         # Graph break for PyTorch
         torch._dynamo.graph_break()
@@ -1059,6 +1401,22 @@ def create_patch_zimage_forward(
 # CACHEDTRANSFORMERBLOCKS CLASS (For backward compatibility with old code)
 # ==============================================================================
 
+# Kwargs accepted by a double-stream block and rejected by the single-stream blocks that follow
+# it. CachedTransformerBlocks receives one kwargs dict -- whatever the model passed to its double
+# blocks -- and forwards it unchanged to both loops, so anything double-only has to be dropped in
+# between. HunyuanVideo splits its modulation dims per stream (`modulation_dims_img` /
+# `modulation_dims_txt`) and its SingleStreamBlock takes a single `modulation_dims`, which is
+# exactly the TypeError fixed upstream in #120 and lost in a later rewrite.
+DOUBLE_BLOCK_ONLY_KWARGS = ("modulation_dims_img", "modulation_dims_txt")
+
+
+def strip_double_block_only_kwargs(kwargs: dict) -> dict:
+    """Return kwargs without the double-stream-only entries, leaving the caller's dict intact."""
+    if not any(name in kwargs for name in DOUBLE_BLOCK_ONLY_KWARGS):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k not in DOUBLE_BLOCK_ONLY_KWARGS}
+
+
 class CachedTransformerBlocks(torch.nn.Module):
     """
     Legacy class for backward compatibility with old wavespeed code.
@@ -1075,8 +1433,13 @@ class CachedTransformerBlocks(torch.nn.Module):
         accept_hidden_states_first=True,
         cat_hidden_states_first=False,
         return_hidden_states_only=False,
-        clone_original_hidden_states=False,
+        direction_threshold=DEFAULT_DIRECTION_THRESHOLD,
+        clone_original_hidden_states=None,
     ):
+        # `clone_original_hidden_states` is accepted so existing callers keep working, and
+        # ignored. Copying the pre-block state is what makes the first residual meaningful at
+        # all, so it is now unconditional; leaving it off silently produced a zero residual and
+        # a cache that never fired. See the comment in forward().
         super().__init__()
         self.transformer_blocks = transformer_blocks
         self.single_transformer_blocks = single_transformer_blocks
@@ -1086,7 +1449,7 @@ class CachedTransformerBlocks(torch.nn.Module):
         self.accept_hidden_states_first = accept_hidden_states_first
         self.cat_hidden_states_first = cat_hidden_states_first
         self.return_hidden_states_only = return_hidden_states_only
-        self.clone_original_hidden_states = clone_original_hidden_states
+        self.direction_threshold = direction_threshold
 
     def forward(self, *args, **kwargs):
         # Simplified implementation - use patch functions above for production
@@ -1099,31 +1462,67 @@ class CachedTransformerBlocks(torch.nn.Module):
         elif "context" in kwargs: txt_arg_name = "context"
         elif "encoder_hidden_states" in kwargs: txt_arg_name = "encoder_hidden_states"
 
+        # Record *how* each stream arrived, not just its value. Rebuilding the call positionally
+        # is only safe when the block's second parameter really is the text stream, and that is
+        # not general: Wan's WanAttentionBlock is forward(x, e, freqs, context, ...) and the model
+        # calls it as block(x, e=..., context=...), so handing the context back in second place
+        # would silently deliver it as the modulation `e`. Passing each stream back under the name
+        # it came in with -- or positionally if that is how it came -- works for every convention
+        # in the tree: img/txt (FLUX, HunyuanVideo), hidden_states/encoder_hidden_states
+        # (diffusers), and x + context= (Wan).
+        # Some blocks have no second stream to take. LTX-2.5's takes one `x` -- itself a
+        # (video, audio) tuple -- and reaches its text through v_context/a_context keywords that
+        # never move, so there is nothing for the wrapper to thread. Popping kwargs[None] there
+        # was a TypeError; carrying `has_encoder` instead lets the same code drive both.
+        img_positional = txt_positional = False
+        has_encoder = True
         if self.accept_hidden_states_first:
-            if args: img = args[0]; args = args[1:]
+            if args: img = args[0]; args = args[1:]; img_positional = True
             else: img = kwargs.pop(img_arg_name)
-            if args: txt = args[0]; args = args[1:]
-            else: txt = kwargs.pop(txt_arg_name)
+            if args: txt = args[0]; args = args[1:]; txt_positional = True
+            elif txt_arg_name is not None: txt = kwargs.pop(txt_arg_name)
+            else: txt = None; has_encoder = False
         else:
-            if args: txt = args[0]; args = args[1:]
-            else: txt = kwargs.pop(txt_arg_name)
-            if args: img = args[0]; args = args[1:]
+            if args: txt = args[0]; args = args[1:]; txt_positional = True
+            elif txt_arg_name is not None: txt = kwargs.pop(txt_arg_name)
+            else: txt = None; has_encoder = False
+            if args: img = args[0]; args = args[1:]; img_positional = True
             else: img = kwargs.pop(img_arg_name)
 
         hidden_states = img
         encoder_hidden_states = txt
-        
-        # Execution without cache if threshold <= 0
-        if self.residual_diff_threshold <= 0.0:
-            for block in self.transformer_blocks:
-                if txt_arg_name == "encoder_hidden_states":
-                    hidden_states = block(hidden_states, *args, encoder_hidden_states=encoder_hidden_states, **kwargs)
+
+        # Spatiotemporal Guidance perturbs specific block indices (LTX passes
+        # `stg_self_attn_blocks` through transformer_options and rewrites the options for those
+        # blocks only). This wrapper stands in for the whole list at once and has no way to
+        # reproduce a per-index change, so when STG is on it runs every block plainly and skips
+        # caching altogether. Losing the speedup is the correct trade against losing the effect.
+        options = kwargs.get("transformer_options") or {}
+        stg_active = bool(options.get("stg_self_attn_blocks"))
+
+        def call_block(block, hidden, encoder):
+            """Invoke one block the same shape the model invoked it."""
+            streams = [(hidden, img_arg_name, img_positional)]
+            if has_encoder:
+                streams.append((encoder, txt_arg_name, txt_positional))
+                if not self.accept_hidden_states_first:
+                    streams.reverse()
+            leading, call_kwargs = [], dict(kwargs)
+            for value, name, positional in streams:
+                if positional or name is None:
+                    leading.append(value)
                 else:
-                    if self.accept_hidden_states_first: 
-                        hidden_states = block(hidden_states, encoder_hidden_states, *args, **kwargs)
-                    else: 
-                        hidden_states = block(encoder_hidden_states, hidden_states, *args, **kwargs)
-                
+                    call_kwargs[name] = value
+            return block(*leading, *args, **call_kwargs)
+
+        self._call_block = call_block
+
+        # Execution without cache if threshold <= 0, or if STG needs per-index behaviour we
+        # cannot reproduce from inside a wrapper that stands in for the whole list.
+        if self.residual_diff_threshold <= 0.0 or stg_active:
+            for block in self.transformer_blocks:
+                hidden_states = call_block(block, hidden_states, encoder_hidden_states)
+
                 if not self.return_hidden_states_only:
                     hidden_states, encoder_hidden_states = hidden_states
                     if not self.return_hidden_states_first: 
@@ -1135,9 +1534,18 @@ class CachedTransformerBlocks(torch.nn.Module):
                     else [encoder_hidden_states, hidden_states], 
                     dim=1
                 )
-                for block in self.single_transformer_blocks: 
+                kwargs = strip_double_block_only_kwargs(kwargs)
+                for block in self.single_transformer_blocks:
                     hidden_states = block(hidden_states, *args, **kwargs)
-                hidden_states = hidden_states[:, encoder_hidden_states.shape[1]:]
+                # Undo the concatenation the same way round it was made. This used to slice off a
+                # leading `encoder_hidden_states` unconditionally, which is only correct when the
+                # encoder stream went first -- with cat_hidden_states_first the image stream is at
+                # the front and the slice returned the tail of the image plus the whole encoder.
+                if self.cat_hidden_states_first:
+                    hidden_states = hidden_states[:, :hidden_states.shape[1]
+                                                  - encoder_hidden_states.shape[1]]
+                else:
+                    hidden_states = hidden_states[:, encoder_hidden_states.shape[1]:]
 
             if self.return_hidden_states_only: 
                 return hidden_states
@@ -1147,36 +1555,52 @@ class CachedTransformerBlocks(torch.nn.Module):
             )
 
         # Execution with cache
-        original_hidden_states = hidden_states.clone() if self.clone_original_hidden_states else hidden_states
-        
+        #
+        # The clone is not optional. FBCache's entire decision rests on
+        #     first_residual = (output of block 0) - (input to block 0)
+        # and ComfyUI's DoubleStreamBlock updates its input in place -- `img += ...` at
+        # comfy/ldm/flux/layers.py:246 -- returning the very object it was handed. Aliasing the
+        # "original" to that object therefore makes the subtraction x - x, so first_residual is
+        # exactly zero on every step.
+        #
+        # Zero is the worst possible value here, because it fails *quietly*: relative MAE becomes
+        # 0 / clamp(0) = 0, which passes any threshold, while cosine_similarity of a null vector
+        # is 0, which fails the hardcoded 0.95 gate. The cache reports a miss forever, the output
+        # stays bit-identical to the unpatched model, and nothing raises. `clone_original_hidden_states`
+        # was gated on model_class_name == "LTXVModel", so every other in-place model -- HunyuanVideo,
+        # HunyuanVideo 1.5, and anything else built on flux's blocks -- silently did nothing.
+        #
+        # The copy is one hidden-states tensor per sampler step, which is noise next to a
+        # transformer block, and the flag has no correct "off" setting, so it no longer selects.
+        original_hidden_states = clone_state(hidden_states)
+
         first_block = self.transformer_blocks[0]
-        if txt_arg_name == "encoder_hidden_states":
-            hidden_states = first_block(hidden_states, *args, encoder_hidden_states=encoder_hidden_states, **kwargs)
-        else:
-            if self.accept_hidden_states_first: 
-                hidden_states = first_block(hidden_states, encoder_hidden_states, *args, **kwargs)
-            else: 
-                hidden_states = first_block(encoder_hidden_states, hidden_states, *args, **kwargs)
-        
+        hidden_states = call_block(first_block, hidden_states, encoder_hidden_states)
+
         if not self.return_hidden_states_only:
             hidden_states, encoder_hidden_states = hidden_states
             if not self.return_hidden_states_first: 
                 hidden_states, encoder_hidden_states = encoder_hidden_states, hidden_states
         
-        first_residual = (hidden_states - original_hidden_states).contiguous()
+        first_residual = subtract_states(hidden_states, original_hidden_states)
         
-        can_use = get_can_use_cache(first_residual, self.residual_diff_threshold)
-        if self.validate_can_use_cache_function: 
+        can_use = get_can_use_cache(first_residual, self.residual_diff_threshold,
+                                self.direction_threshold)
+        if self.validate_can_use_cache_function:
             can_use = self.validate_can_use_cache_function(can_use)
+        note_cache_decision(can_use)
         
         torch._dynamo.graph_break()
         
         if can_use:
             result = apply_cached_residual(hidden_states, first_residual, encoder_hidden_states)
-            if isinstance(result, tuple):
-                hidden_states, encoder_hidden_states = result
-            else:
+            # Decided by whether an encoder stream was passed, not by whether the result happens
+            # to be a tuple: with a tuple hidden state (LTX-2.5's video+audio pair) an isinstance
+            # check unpacks the two modalities into (hidden, encoder) and throws the audio away.
+            if encoder_hidden_states is None:
                 hidden_states = result
+            else:
+                hidden_states, encoder_hidden_states = result
         else:
             set_buffer("first_hidden_states_residual", first_residual)
             hidden_states, encoder_hidden_states, hr, er = self.call_remaining_transformer_blocks(
@@ -1196,21 +1620,17 @@ class CachedTransformerBlocks(torch.nn.Module):
         )
 
     def call_remaining_transformer_blocks(self, hidden_states, encoder_hidden_states, *args, txt_arg_name=None, **kwargs):
-        original_hidden_states = hidden_states.clone() if self.clone_original_hidden_states else hidden_states
+        # Same aliasing hazard as in forward(): these two are the reference points for the
+        # residuals that get cached, and blocks that update in place would zero them out.
+        original_hidden_states = clone_state(hidden_states)
         original_encoder_hidden_states = (
-            encoder_hidden_states.clone() if self.clone_original_hidden_states and encoder_hidden_states is not None 
-            else encoder_hidden_states
+            clone_state(encoder_hidden_states) if encoder_hidden_states is not None
+            else None
         )
 
         for block in self.transformer_blocks[1:]:
-            if txt_arg_name == "encoder_hidden_states":
-                hidden_states = block(hidden_states, *args, encoder_hidden_states=encoder_hidden_states, **kwargs)
-            else:
-                if self.accept_hidden_states_first: 
-                    hidden_states = block(hidden_states, encoder_hidden_states, *args, **kwargs)
-                else: 
-                    hidden_states = block(encoder_hidden_states, hidden_states, *args, **kwargs)
-            
+            hidden_states = self._call_block(block, hidden_states, encoder_hidden_states)
+
             if not self.return_hidden_states_only:
                 hidden_states, encoder_hidden_states = hidden_states
                 if not self.return_hidden_states_first: 
@@ -1222,9 +1642,10 @@ class CachedTransformerBlocks(torch.nn.Module):
                 else [encoder_hidden_states, hidden_states], 
                 dim=1
             )
-            for block in self.single_transformer_blocks: 
+            kwargs = strip_double_block_only_kwargs(kwargs)
+            for block in self.single_transformer_blocks:
                 hidden_states = block(hidden_states, *args, **kwargs)
-            
+
             if self.cat_hidden_states_first:
                 hidden_states, encoder_hidden_states = hidden_states.split(
                     [hidden_states.shape[1] - encoder_hidden_states.shape[1], encoder_hidden_states.shape[1]], 
@@ -1236,12 +1657,9 @@ class CachedTransformerBlocks(torch.nn.Module):
                     dim=1
                 )
 
-        hidden_states = hidden_states.flatten().contiguous().reshape(hidden_states.shape)
-        if encoder_hidden_states is not None:
-            encoder_hidden_states = encoder_hidden_states.flatten().contiguous().reshape(encoder_hidden_states.shape)
-
-        res_h = (hidden_states - original_hidden_states).contiguous()
-        res_e = (encoder_hidden_states - original_encoder_hidden_states).contiguous() if encoder_hidden_states is not None else None
+        res_h = subtract_states(hidden_states, original_hidden_states)
+        res_e = (subtract_states(encoder_hidden_states, original_encoder_hidden_states)
+                 if encoder_hidden_states is not None else None)
         
         return hidden_states, encoder_hidden_states, res_h, res_e
 
@@ -1250,12 +1668,13 @@ class CachedTransformerBlocks(torch.nn.Module):
 __all__ = [
     'CacheContext',
     'create_cache_context',
+    'clear_all_cache_contexts',
     'get_current_cache_context',
     'set_current_cache_context',
     'cache_context',
     'patch_get_output_data',
-    'detect_model_architecture',
-    'get_model_patch_function',
+    'ModelRoute',
+    'detect_model_route',
     'create_patch_flux_forward',
     'create_patch_unet_model__forward',
     'create_patch_zimage_forward',
